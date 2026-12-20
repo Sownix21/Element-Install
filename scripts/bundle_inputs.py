@@ -11,7 +11,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def chart_digest(path, snapshot=False):
+def chart_files(path, snapshot=False):
     files = {}
     with tarfile.open(path) as archive:
         for entry in archive:
@@ -27,7 +27,11 @@ def chart_digest(path, snapshot=False):
                 # The builder appends the upstream commit solely for traceability.
                 data = re.sub(rb"(?m)^(version: [0-9.]+)-sha[0-9a-f]{12}$", rb"\1", data)
             files[name] = digest(data)
-    return json_digest(files)
+    return files
+
+
+def chart_digest(path, snapshot=False):
+    return json_digest(chart_files(path, snapshot))
 
 
 def json_digest(obj):

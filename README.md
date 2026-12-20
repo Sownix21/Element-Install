@@ -66,6 +66,8 @@ After enabling registration, try signing up with a new address and check that th
 
 ## GitHub mirror
 
+The release title highlights changed filenames. The **Changed files** section lists updated images and expands to show the chart paths and binary archives added, updated or removed since the previous bundle. `element update` prints the release link and skips infrastructure-only changes when the installed ESS chart and this server’s images still match.
+
 GitHub Actions checks upstream daily at **03:17 UTC**. The mirror packages the latest commit on Element's `main` that touched `charts/matrix-stack`, including changes between stable releases. The manifest records the source commit. A check publishes a release when the installation inputs differ from the latest bundle: packaged chart files (including templates, defaults and schema), dependency versions or binaries, image digests, or supported architectures. Top-level chart guides, docs and CI fixtures, archive timestamps, source commit labels and mirror-script edits alone do not trigger publication. Use **Actions → Build install bundle → Run workflow** to check immediately. [Bundle releases](https://github.com/Sownix21/Element-Install/releases)
 
 Each release lists its supported Linux architectures in `manifest.json` under `architectures`. The runner matches published K3s binaries and air-gap archives to Helm binaries, then checks every required container image for each platform. A missing platform is explained in the build log. The VPS downloads its own architecture and shared charts. Existing servers opt in to the main snapshot using `element update`.
@@ -73,6 +75,8 @@ Each release lists its supported Linux architectures in `manifest.json` under `a
 The VPS needs access to GitHub raw content, releases and their asset CDN, plus Let's Encrypt and the distribution mirror for any missing OS packages. Existing installations upgrade on demand with `element update`. Rerun the one-liner to get a newer management console.
 
 ## Backups and recovery
+
+Recent versions give MatrixRTC up to an hour to finish active calls. Stop, restart and backup wait for the pods to exit. The backup includes the Valkey volume when present. If an upgrade reports a PostgreSQL claim mismatch, check which volume holds your live data before changing the Helm setting. An older upstream chart could mount its default volume even when you configured a different one. [Upstream changelog](https://github.com/element-hq/ess-helm/blob/main/CHANGELOG.md)
 
 `element backup` writes a root-only, **unencrypted** archive under `/var/backups/element-install/`. Allow space there for the compressed database and media. Messages and calls pause during the copy. If the host loses power during backup, use `element start` to resume a previously running stack. Copy the archive off the VPS before uninstalling.
 

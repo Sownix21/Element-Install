@@ -57,6 +57,7 @@ register chart-cm all "cert-manager-${CM_TAG}.tgz"
 # Render the charts exactly as the installer will use them and collect every image.
 cat > work/ess-values.yaml <<'EOF'
 serverName: example.org
+image: {pullPolicy: IfNotPresent}
 certManager: {clusterIssuer: letsencrypt-prod}
 synapse: {ingress: {host: matrix.example.org}}
 matrixAuthenticationService: {ingress: {host: account.example.org}}
@@ -65,8 +66,11 @@ elementWeb: {ingress: {host: chat.example.org}}
 elementAdmin: {ingress: {host: admin.example.org}}
 EOF
 "$HELM" template ess "dist/matrix-stack-${ESS_VER}.tgz" -n ess -f work/ess-values.yaml > work/ess.yaml
+"$HELM" template ess "dist/matrix-stack-${ESS_VER}.tgz" -n ess -f work/ess-values.yaml --is-upgrade >> work/ess.yaml
 "$HELM" template cert-manager "dist/cert-manager-${CM_TAG}.tgz" -n cert-manager \
   --set crds.enabled=true > work/cm.yaml
+"$HELM" template cert-manager "dist/cert-manager-${CM_TAG}.tgz" -n cert-manager \
+  --set crds.enabled=true --is-upgrade >> work/cm.yaml
 
 REF_RE='^[a-z0-9.-]+\.[a-z]+(:[0-9]+)?/[a-z0-9._/-]+:[A-Za-z0-9._-]+$'
 images_of() {
@@ -104,6 +108,27 @@ for arch in $ARCHES; do
   fi
 done
 fingerprint=$(python3 scripts/bundle_inputs.py candidate work "$ESS_VER" "$CM_TAG" "$K3S_TAG" "$HELM_TAG")
+
+# Upgrade the current auto-generated header once, even on an unchanged run.
+# Preserve edited titles and notes and leave all existing assets in place.
+refresh_header() {
+  local latest=$1 previous_tag title
+  gh release view "$latest" --json name,body > work/header.json
+  if ! jq -e --arg tag "$latest" '.name == $tag and (.body | test("^ESS [^,]+, cert-manager [^,]+, K3s [^,]+, Helm [^ ]+\\. Built for: [a-z0-9 ]+\\.\\s*$"))' work/header.json >/dev/null; then
+    return
+  fi
+  previous_tag=$(gh release list --exclude-drafts --exclude-pre-releases --limit 2 --json tagName |
+    jq -r --arg latest "$latest" 'if .[0].tagName == $latest then .[1].tagName // empty else empty end')
+  [[ -n $previous_tag ]] || return 0
+  if ! compgen -G 'work/latest/matrix-stack-*.tgz' > /dev/null; then
+    gh release download "$latest" -p 'matrix-stack-*.tgz' -p 'cert-manager-*.tgz' -D work/latest
+  fi
+  gh release download "$previous_tag" -p manifest.json -p 'matrix-stack-*.tgz' -p 'cert-manager-*.tgz' -D work/previous
+  title=$(python3 scripts/release_notes.py work/previous work/latest work/notes.md)
+  gh release edit "$latest" --title "$title" --notes-file work/notes.md
+  cat work/notes.md >> "$GITHUB_STEP_SUMMARY"
+}
+
 # Compare to the release actually offered to a fresh VPS, including bundles
 # published before input fingerprints were added. Fail on network errors.
 latest_tag=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json isLatest,tagName --jq '.[] | select(.isLatest) | .tagName')
@@ -116,6 +141,7 @@ if [[ -n $latest_tag ]]; then
   fi
   if [[ $fingerprint == "$previous" ]]; then
     echo "Installation inputs match $latest_tag. No new release."
+    refresh_header "$latest_tag"
     exit 0
   fi
 fi
@@ -140,7 +166,7 @@ for arch in $ARCHES; do
   sums="sha256sum-$arch.txt"
   gh release download "$K3S_TAG" -R k3s-io/k3s -D "work/k3s-$arch" -p "$bin" -p "$air"
   (cd "work/k3s-$arch"
-   awk -v b="$bin" -v a="$air" '$2==b || $2==a' "../$sums" > want.txt
+   awk -v b="$bin" -v a="$air" '{sub(/^\*/, "", $2)} $2==b || $2==a {print $1 "  " $2}' "../$sums" > want.txt
    [[ $(wc -l < want.txt) -eq 2 ]] || die "K3s checksums missing for $arch"
    sha256sum -c want.txt)
   mv "work/k3s-$arch/$bin" "dist/k3s-$arch"
@@ -204,12 +230,16 @@ PY
 [[ $(python3 scripts/bundle_inputs.py published dist) == "$fingerprint" ]] || die "bundle inputs changed during build"
 
 # ----------------------------------------------------------------- publish --
+if [[ -n $latest_tag ]] && ! compgen -G 'work/latest/matrix-stack-*.tgz' > /dev/null; then
+  gh release download "$latest_tag" -p 'matrix-stack-*.tgz' -p 'cert-manager-*.tgz' -D work/latest
+fi
+title=$(python3 scripts/release_notes.py work/latest dist work/notes.md)
+cat work/notes.md >> "$GITHUB_STEP_SUMMARY"
 # Create as a draft, then publish, so the VPS never sees a half-uploaded release.
 if [[ $draft != true ]]; then
-  gh release create "$BUNDLE_TAG" --draft --title "$BUNDLE_TAG" --target "$GITHUB_SHA" \
-    --notes "ESS ${ESS_VER}, cert-manager ${CM_TAG}, K3s ${K3S_TAG}, Helm ${HELM_TAG}. Built for: ${ARCHES}."
+  gh release create "$BUNDLE_TAG" --draft --title "$title" --target "$GITHUB_SHA" --notes-file work/notes.md
 fi
 gh release upload "$BUNDLE_TAG" dist/* --clobber
-gh release edit "$BUNDLE_TAG" --draft=false --latest
+gh release edit "$BUNDLE_TAG" --title "$title" --notes-file work/notes.md --draft=false --latest
 echo "Published $BUNDLE_TAG"
 

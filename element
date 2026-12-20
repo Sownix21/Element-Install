@@ -99,14 +99,23 @@ def manifest(tag=None):
     if (data.get("schema") != 1 or not NAME.fullmatch(data.get("tag", ""))
             or data["tag"] in (".", "..") or (tag and tag != data["tag"])):
         raise ValueError("Unsupported bundle manifest. Rerun the one-line installer to refresh element.")
+    seen = set()
     for item in data["files"]:
         if (not NAME.fullmatch(item["name"]) or item["name"] in (".", "..")
+                or item["name"] in seen or not isinstance(item.get("size"), int) or item["size"] <= 0
                 or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])):
             raise ValueError(f"Invalid manifest entry: {item['name']}")
+        seen.add(item["name"])
     data["base"] = f"{BUNDLE_URL}/download/{data['tag']}"
     available = sorted({f["arch"] for f in data["files"] if f["role"] == "k3s-bin"})
     if ARCH not in available:
         raise ValueError(f"Bundle {data['tag']} has no complete build for {ARCH}. Available: {', '.join(available)}.")
+    for role in ("helm", "k3s-bin", "k3s-install", "k3s-airgap", "chart-cm", "chart-ess"):
+        one(data, role)
+    for role in ("image-ess", "image-cm"):
+        refs = {f["ref"] for f in data["files"] if f["role"] == role}
+        if not refs or refs != {f["ref"] for f in pick(data, role)}:
+            raise ValueError(f"Incomplete {role} images for {ARCH} in {data['tag']}.")
     return data
 
 
@@ -129,16 +138,20 @@ def fetch(man, item):
         return dest
     part = dest.with_name(dest.name + ".part")
     for _ in range(2):
-        if not (part.exists() and sha256(part) == item["sha256"]):
-            print(f"Downloading {item['name']} ({item['size'] / 1e6:.0f} MB) ...", flush=True)
-            try:
-                run(*CURL, "-C", "-", "-o", str(part), f"{man['base']}/{item['name']}")
-            except subprocess.CalledProcessError as error:
-                if error.returncode in (33, 36) or (part.exists() and part.stat().st_size >= item["size"]):
-                    part.unlink(missing_ok=True)
-                    continue
-                # Keep partial content across network failures or operator retries.
-                raise
+        if part.exists() and part.stat().st_size >= item["size"]:
+            if sha256(part) == item["sha256"]:
+                os.replace(part, dest)
+                return dest
+            part.unlink()
+        print(f"Downloading {item['name']} ({item['size'] / 1e6:.0f} MB) ...", flush=True)
+        try:
+            run(*CURL, "-C", "-", "-o", str(part), f"{man['base']}/{item['name']}")
+        except subprocess.CalledProcessError as error:
+            if error.returncode in (33, 36):
+                part.unlink(missing_ok=True)
+                continue
+            # Keep partial content across network failures or operator retries.
+            raise
         if part.exists() and sha256(part) == item["sha256"]:
             os.replace(part, dest)
             return dest
@@ -342,7 +355,8 @@ def deploy(cfg, man, settings=None, *, rollback_on_error=False):
     load_images(man, "image-ess")
     print(f"Deploying official ESS Community {man['versions']['ess_tag']} ...", flush=True)
     run("helm", "upgrade", "--install", "ess", str(chart), "-n", "ess", "--create-namespace",
-        "--values", "-", "--wait", "--timeout", "20m", *(["--atomic"] if rollback_on_error else []),
+        "--values", "-", "--wait", "--timeout", "70m" if settings is not None else "20m",
+        *(["--atomic"] if rollback_on_error else []),
         input=json.dumps(settings if settings is not None else values(cfg, traefik_ip())))
 
 
@@ -366,8 +380,6 @@ def register():
 
 
 def check_host():
-    if ARCH is None:
-        raise ValueError(f"Unsupported CPU architecture: {platform.machine()}.")
     if (os.cpu_count() or 0) < 2:
         raise ValueError("The upstream quick setup requires at least two CPUs.")
     mem = re.search(r"^MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)
@@ -387,7 +399,8 @@ def install():
         raise ValueError("Use a dedicated Debian or Ubuntu VPS running systemd.")
     if PAUSED.exists():
         raise ValueError("Run element start before resuming setup.")
-    if not CONFIG.exists():
+    fresh = not CONFIG.exists()
+    if fresh:
         paths = [COMMAND, Path("/etc/rancher/k3s"), Path("/var/lib/rancher/k3s"),
                  Path("/etc/kubernetes"), Path("/etc/systemd/system/k3s.service")]
         if any(path.exists() for path in paths) or shutil.which("k3s"):
@@ -399,9 +412,8 @@ def install():
     cfg = read(CONFIG)
     write(COMMAND, Path(__file__).read_bytes(), 0o755)
     if not cfg.get("deployed"):
-        if ARCH is None:
-            raise ValueError(f"Unsupported CPU architecture: {platform.machine()}.")
-        packages()
+        if not fresh:
+            packages()
         if "bundle" not in cfg:  # setup started by the older, non-mirrored installer
             cfg["bundle"] = manifest()["tag"]
             save(CONFIG, cfg)
@@ -419,6 +431,35 @@ def install():
     print("Run element from any directory to manage your installation.")
 
 
+def database_claim():
+    volumes = json.loads(run(*ESS, "get", "sts/ess-postgres", "-o",
+                             "jsonpath={.spec.template.spec.volumes}", capture=True))
+    for volume in volumes:
+        if volume["name"] == "database":
+            return volume.get("persistentVolumeClaim", {}).get("claimName")
+    raise ValueError("Could not identify the PostgreSQL data volume.")
+
+
+def upgrade_values(active, target):
+    # Migrate only unambiguous aliases. Never guess which database holds data.
+    version = tuple(map(int, target.split("-")[0].split(".")))
+    if version >= (26, 12, 1):
+        for component in (active.get("hookshot"), active.get("matrixRTC", {}).get("sfu"), active.get("synapse")):
+            if component and "redis" in component:
+                if "redisOrValkey" in component and component["redis"] != component["redisOrValkey"]:
+                    raise ValueError("Both redis and redisOrValkey are set. Resolve conflicting Helm values first.")
+                component["redisOrValkey"] = component.pop("redis")
+    if version >= (26, 12, 2) and "restrictRoomCreationToLocalUsers" in active.get("matrixRTC", {}):
+        raise ValueError("Review the removed matrixRTC.restrictRoomCreationToLocalUsers setting before upgrading. "
+                         "See the upstream 26.12.2 release notes.")
+    if version >= (26, 12, 3):
+        claim = active.get("postgres", {}).get("storage", {}).get("existingClaim")
+        if claim and database_claim() != claim:
+            raise ValueError(f"PostgreSQL is not using the configured claim {claim}. "
+                             "Verify the data volume before upgrading through 26.12.3.")
+    return active
+
+
 def update():
     cfg = read(CONFIG)
     man = manifest()
@@ -432,11 +473,15 @@ def update():
     if cfg.get("bundle"):
         cfg.setdefault("infrastructure_bundle", cfg["bundle"])
     print(f"Installed {current['chart']} ({current['status']}) | Latest {chart_name}")
-    if (current["status"] == "deployed" and current["chart"] == chart_name
-            and cfg.get("bundle") == man["tag"]):
-        cfg["version"] = tag
-        cfg["bundle"] = man["tag"]
-        save(CONFIG, cfg)
+    print(f"Bundle changes: {BUNDLE_URL}/tag/{man['tag']}")
+    same_chart = current["status"] == "deployed" and current["chart"] == chart_name
+    if same_chart and cfg.get("bundle") == man["tag"]:
+        print("ESS is up to date.")
+        return
+    old_images = ess_images(manifest(cfg["bundle"])) if cfg.get("bundle") else {}
+    new_images = ess_images(man)
+    if same_chart and old_images and old_images == new_images:
+        print("The new bundle has no ESS changes for this server.")
         return
     if "source_commit" in man:
         print("Upstream main snapshot: https://github.com/element-hq/ess-helm/commit/" + man["source_commit"])
@@ -444,11 +489,21 @@ def update():
         print(f"https://github.com/element-hq/ess-helm/releases/tag/{tag}")
     if input("Review release notes and back up your data. Apply this release? [y/N] ").lower() == "y":
         check_disk(man, "chart-ess", "image-ess")
-        deploy(cfg, man, helm_values())
+        active = upgrade_values(helm_values(), man["versions"]["ess"])
+        # A replaced tag alone doesn't change the pod template. Make the
+        # revision visible to Kubernetes so it starts the new local image.
+        if any(old_images[ref] != new_images[ref] for ref in old_images.keys() & new_images.keys()):
+            revision = hashlib.sha256(json.dumps(new_images, sort_keys=True).encode()).hexdigest()
+            active.setdefault("labels", {})["element-install/image-revision"] = revision[:16]
+        deploy(cfg, man, active)
         cfg["version"] = tag
         cfg["bundle"] = man["tag"]
         save(CONFIG, cfg)
         verify(cfg)
+
+
+def ess_images(man):
+    return {f["ref"]: f.get("source_digest") or f["sha256"] for f in pick(man, "image-ess")}
 
 
 # ------------------------------------------------------------ operations ----
@@ -465,6 +520,26 @@ def workloads():
     return replicas
 
 
+def wait_for_shutdown():
+    # Terminating pods can outlive the controller's reported replica count.
+    # MatrixRTC allows ongoing calls to drain for up to an hour.
+    started = time.monotonic()
+    grace = 360
+    while True:
+        pods = json.loads(run(*ESS, "get", "pods", "-o", "json", capture=True))
+        active = [p for p in pods["items"] if p["status"].get("phase") not in ("Succeeded", "Failed")]
+        if not active:
+            return
+        allowed = max(p["spec"].get("terminationGracePeriodSeconds", 30) for p in active) + 120
+        if allowed > grace:
+            grace = allowed
+            print(f"Waiting up to {grace // 60} minutes for graceful shutdown, including active calls.", flush=True)
+        if time.monotonic() - started >= grace:
+            names = ", ".join(p["metadata"]["name"] for p in active)
+            raise ValueError(f"Still stopping {names}. Check element diagnose and retry.")
+        time.sleep(3)
+
+
 def scale(start):
     if not PAUSED.exists():
         if start:
@@ -474,20 +549,12 @@ def scale(start):
     replicas = read(PAUSED)
     for name, count in replicas.items():
         run(*ESS, "scale", name, "--replicas", str(count if start else 0))
-    for name in replicas:
-        if start:
-            run(*ESS, "rollout", "status", name, "--timeout=10m")
-        else:
-            # Kubernetes omits status.replicas when zero.
-            for _ in range(180):
-                count = run(*ESS, "get", name, "-o", "jsonpath={.status.replicas}", capture=True)
-                if count in ("", "0"):
-                    break
-                time.sleep(2)
-            else:
-                raise ValueError(f"Still stopping {name}. Retry element stop.")
     if start:
+        for name in replicas:
+            run(*ESS, "rollout", "status", name, "--timeout=10m")
         PAUSED.unlink()
+    else:
+        wait_for_shutdown()
 
 
 def status():
@@ -598,30 +665,28 @@ def backup():
     volumes = {}
     storage = LOCAL_STORAGE.resolve()
     for claim in claims:
-        pv = json.loads(run(*KUBE, "get", "pv", claim["spec"]["volumeName"], "-o", "json", capture=True))
+        volume_name = claim["spec"].get("volumeName")
+        if not volume_name:
+            raise ValueError(f"Cannot back up unbound claim {claim['metadata']['name']}.")
+        pv = json.loads(run(*KUBE, "get", "pv", volume_name, "-o", "json", capture=True))
         spec = pv["spec"]
         path = Path(spec.get("hostPath", spec.get("local", {})).get("path", "/")).resolve()
         if storage not in path.parents or not path.is_dir():
             raise ValueError("Cold backup requires K3s local-path storage on this node.")
         volumes[claim["metadata"]["name"]] = path
-    if not {"ess-postgres-data", "ess-synapse-media"}.issubset(volumes):
-        raise ValueError("Expected the bundled PostgreSQL and Synapse media claims.")
+    active = helm_values()
+    media = active.get("synapse", {}).get("media", {}).get("storage", {})
+    if (database_claim() not in volumes or media.get("existingVolume")
+            or (media.get("existingClaim") or "ess-synapse-media") not in volumes):
+        raise ValueError("Backup requires persistent PostgreSQL and Synapse media claims on this node.")
     BACKUPS.mkdir(mode=0o700, parents=True, exist_ok=True)
     resume = not PAUSED.exists()
     with tempfile.TemporaryDirectory(dir=BACKUPS) as tmp:
         stage = Path(tmp)
         try:
             scale(False)
-            # Controllers can report zero before terminating pods release their disks.
-            for _ in range(120):
-                pods = json.loads(run(*ESS, "get", "pods", "-o", "json", capture=True))
-                if all(p["status"].get("phase") in ("Succeeded", "Failed") for p in pods["items"]):
-                    break
-                time.sleep(2)
-            else:
-                raise ValueError("ESS pods still active. Volume copy cancelled.")
             save(stage / "config.json", read(CONFIG))
-            save(stage / "values.json", helm_values())
+            save(stage / "values.json", active)
             save(stage / "replicas.json", read(PAUSED))
             for resource in ("secret", "configmap", "pvc"):
                 write(stage / (resource + ".json"),

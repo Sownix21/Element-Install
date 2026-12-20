@@ -30,7 +30,7 @@ class Operations(unittest.TestCase):
                 with self.assertRaises(OSError):
                     element.scale(False)
             self.assertEqual(element.read(element.PAUSED), counts)
-            with patch.object(element, "run", return_value=""):
+            with patch.object(element, "run", return_value='{"items":[]}'):
                 element.scale(False)
             get_workloads.assert_called_once()
         with patch.object(element, "run") as run:
@@ -42,7 +42,7 @@ class Operations(unittest.TestCase):
     def test_failed_upgrade_keeps_previous_version(self):
         element.save(element.CONFIG, {"version": "1.2.3", "deployed": True})
         previous = json.dumps([{"chart": "matrix-stack-1.2.3", "status": "deployed"}])
-        bundle = {"tag": "bundle-2", "versions": {"ess_tag": "1.2.4", "ess": "1.2.4"}}
+        bundle = {"tag": "bundle-2", "versions": {"ess_tag": "1.2.4", "ess": "1.2.4"}, "files": []}
         with patch.object(element, "manifest", return_value=bundle), \
              patch.object(element, "run", side_effect=[previous, "{}"]), \
              patch.object(element, "check_disk"), \
@@ -102,11 +102,13 @@ class Operations(unittest.TestCase):
     def test_backup_archive_contains_cold_volumes_and_restores_counts(self):
         root = element.CONFIG.parent
         element.save(element.CONFIG, {"server": "example.org", "deployed": True})
-        volumes = ["ess-postgres-data", "ess-synapse-media"]
+        volumes = ["ess-postgres-data", "ess-synapse-media", "ess-valkey"]
         for name in volumes:
             (root / name).mkdir()
             (root / name / "sample").write_bytes(name.encode())
         def kubectl(*args, **kwargs):
+            if "sts/ess-postgres" in args:
+                return '[{"name":"database","persistentVolumeClaim":{"claimName":"ess-postgres-data"}}]'
             if "pvc" in args and "get" in args and "pv" not in args:
                 return json.dumps({"items": [{"metadata": {"name": n}, "spec": {"volumeName": n}} for n in volumes]})
             if "pv" in args:
@@ -126,6 +128,35 @@ class Operations(unittest.TestCase):
             for n in volumes:
                 self.assertEqual(archive.extractfile("volumes/" + n + "/sample").read(), n.encode())
             self.assertEqual(json.load(archive.extractfile("replicas.json")), {"deployment/web": 2})
+
+    def test_waits_for_terminating_rtc_even_after_six_minutes(self):
+        draining = {"status": {"phase": "Running"}, "spec": {"terminationGracePeriodSeconds": 3600}}
+        responses = [json.dumps({"items": [draining]}), '{"items":[]}']
+        with patch.object(element, "run", side_effect=responses), \
+             patch.object(element.time, "monotonic", side_effect=[0, 600]), \
+             patch.object(element.time, "sleep") as sleep:
+            element.wait_for_shutdown()
+        sleep.assert_called_once()
+
+    def test_upgrade_migrates_redis_and_checks_database_mount(self):
+        active = {"synapse": {"redis": {"host": "cache"}}, "postgres": {"storage": {"existingClaim": "db"}}}
+        with patch.object(element, "database_claim", return_value="ess-postgres-data"):
+            with self.assertRaisesRegex(ValueError, "configured claim"):
+                element.upgrade_values(active, "26.12.5-shaabc")
+        with patch.object(element, "database_claim", return_value="db"):
+            migrated = element.upgrade_values(active, "26.12.5-shaabc")
+        self.assertEqual(migrated["synapse"], {"redisOrValkey": {"host": "cache"}})
+
+    def test_infrastructure_only_change_does_not_upgrade_ess(self):
+        element.save(element.CONFIG, {"bundle": "old", "deployed": True})
+        images = [{"role": "image-ess", "arch": element.ARCH, "ref": "web:1", "sha256": "abc"}]
+        bundle = {"tag": "new", "files": images, "versions": {"ess": "1.0.0", "ess_tag": "1.0.0"}}
+        release = '[{"status":"deployed","chart":"matrix-stack-1.0.0"}]'
+        with patch.object(element, "manifest", side_effect=[bundle, dict(bundle, tag="old")]), \
+             patch.object(element, "run", return_value=release), patch("builtins.input") as prompt:
+            element.action("update")
+        prompt.assert_not_called()
+        self.assertEqual(element.read(element.CONFIG)["bundle"], "old")
 
 
 if __name__ == "__main__":

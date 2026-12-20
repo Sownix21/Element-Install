@@ -8,6 +8,9 @@ on:
       - "scripts/build-bundle.sh"
       - "scripts/platforms.py"
       - "scripts/bundle_inputs.py"
+      - "scripts/release_notes.py"
+      - "element"
+      - "tests/**"
   schedule:
     - cron: "17 3 * * *"    # daily, UTC
   workflow_dispatch:
